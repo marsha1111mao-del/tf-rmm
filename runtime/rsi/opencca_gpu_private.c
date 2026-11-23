@@ -469,6 +469,31 @@ static void invalidate(const void *memory, size_t bytes)
 	dsb(sy);
 }
 
+static void invalidate_outputs(const unsigned char *shared,
+			       const struct gpu_firmware_output_range *ranges,
+			       unsigned int count)
+{
+	unsigned long ctr;
+
+	__asm__ volatile ("mrs %0, ctr_el0" : "=r" (ctr));
+	if ((4U << ((ctr >> 16U) & 15U)) != GPU_FIRMWARE_CACHE_LINE) {
+		for (unsigned int i = 0U; i < count; i++)
+			invalidate(shared + ranges[i].offset, ranges[i].size);
+		return;
+	}
+	/* Each discovered output begins on its own line. No load or device
+	 * access crosses the common completion barrier.
+	 */
+	for (unsigned int i = 0U; i < count; i++) {
+		uintptr_t line = (uintptr_t)shared + ranges[i].offset;
+		uintptr_t end = line + ranges[i].size;
+
+		for (; line < end; line += GPU_FIRMWARE_CACHE_LINE)
+			__asm__ volatile ("dc ivac, %0" :: "r" (line) : "memory");
+	}
+	dsb(sy);
+}
+
 static void irq_next(unsigned int csg, uint64_t epoch, uint64_t after,
 		     struct gpu_private_result *result)
 {
@@ -525,6 +550,7 @@ static const struct gpu_firmware_ops firmware_operations = {
 	.address = table_pa,
 	.clean = clean,
 	.invalidate = invalidate,
+	.invalidate_outputs = invalidate_outputs,
 	.install = opencca_gpu_firmware_install,
 	.boot = opencca_gpu_firmware_boot,
 	.configuration = opencca_gpu_firmware_configuration,
@@ -1151,16 +1177,27 @@ void handle_rsi_opencca_gpu_private(struct rec *rec, struct rsi_result *res)
 							owner, handle, &result);
 		}
 		break;
-	case GPU_PRIVATE_TASK_OBSERVER_POLL:
-		if ((b | c | d | e) != 0UL ||
+	case GPU_PRIVATE_TASK_OBSERVER_POLL: {
+		unsigned long samples = b ? b : 1UL;
+
+		if (samples > 4UL || (c | d | e) != 0UL ||
 		    !opencca_gpu_service_isolated(owner,
 						  xshm_endpoint_id(owner)))
 			break;
 		client = xshm_endpoint_peer(owner, a, &peer_id);
-		if (client != NULL)
+		if (client == NULL)
+			break;
+		/* Share the routing boundary, not the observation proof or credit.
+		 * Each read still validates the live task and charges one sample.
+		 * Bound the extra time under the global policy lock.
+		 */
+		do {
 			gpu_firmware_task_observer_poll(
 				&operations, owner, client, handle, &result);
+		} while (--samples && result.status == GPU_PRIVATE_SUCCESS &&
+			 !result.value[0] && result.value[2]);
 		break;
+	}
 	case GPU_PRIVATE_TASK_VALIDATE:
 	case GPU_PRIVATE_TASK_PREPARE:
 	case GPU_PRIVATE_TASK_PREPARE_LAUNCH:

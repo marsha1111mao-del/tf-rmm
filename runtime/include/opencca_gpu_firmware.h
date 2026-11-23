@@ -112,12 +112,20 @@ struct gpu_firmware_irq_ops {
 			 unsigned long[4]);
 };
 
+struct gpu_firmware_output_range {
+	uint32_t offset, size;
+};
+
 struct gpu_firmware_ops {
 	bool (*digest)(const void *image, size_t size,
 		       unsigned char output[32]);
 	unsigned long (*address)(const void *memory);
 	void (*clean)(const void *memory, size_t size);
 	void (*invalidate)(const void *memory, size_t size);
+	/* One full barrier after invalidating all validated output ranges. */
+	void (*invalidate_outputs)(const unsigned char *shared,
+				   const struct gpu_firmware_output_range *ranges,
+				   unsigned int count);
 	bool (*install)(unsigned long root);
 	bool (*boot)(unsigned long root);
 	bool (*configuration)(unsigned long root,
