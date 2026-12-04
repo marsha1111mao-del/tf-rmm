@@ -2854,6 +2854,109 @@ bool gpu_private_mapping_accept(const void *service, const void *owner,
 		(!ctx->direct_mapping && version == 0UL));
 }
 
+/* Process a complete L3 span at a time while retaining per-leaf owner,
+ * permission and backing-reference accounting. These are <=2-MiB extents,
+ * not hardware L2 block PTEs; partial unmap/replacement stays fully tracked.
+ */
+static bool map_reserve_extents(const struct gpu_private_ops *ops,
+                               const void *owner, struct private_context *ctx,
+                               struct private_map_transaction *tx,
+                               struct private_bo *bo, unsigned long end)
+{
+    while (tx->cursor < end) {
+        unsigned long va = tx->request.iova + tx->cursor * GPU_PRIVATE_PAGE_SIZE;
+        struct table_transaction reservation = {0};
+        unsigned int table = walk(ops, ctx, va, bo != NULL ? &reservation : NULL);
+        unsigned int index = (unsigned int)((va >> 12U) & 511UL);
+        unsigned long count = end - tx->cursor;
+        if (count > ENTRIES - index) count = ENTRIES - index;
+        for (unsigned int i = 0U; i < reservation.count; i++) {
+            unsigned int n = tx->reservations++;
+            assert(n < ENTRIES);
+            backing[tx->journal[1]][n].ipa_page = reservation.parent[i] |
+                ((uint32_t)reservation.entry[i] << 16U);
+            backing[tx->journal[1]][n].pa_page = reservation.child[i];
+        }
+        if (table == GPU_PRIVATE_TABLES) {
+            if (bo != NULL) return false;
+            tx->cursor += count;
+            continue;
+        }
+        for (unsigned long i = 0UL; i < count; i++) {
+            unsigned int tag = leaf_object[table][index + i];
+            if (tables[table][index + i] == 0UL && tag == 0U) continue;
+            if (tag == 0U || tag > GPU_PRIVATE_OBJECTS ||
+                objects[tag - 1U].control || objects[tag - 1U].owner != owner ||
+                objects[tag - 1U].service != ctx->service ||
+                objects[tag - 1U].mapped == 0U ||
+                (tables[table][index + i] & (PTE_TABLE | PTE_AF | PTE_USER)) !=
+                    (PTE_TABLE | PTE_AF | PTE_USER)) return false;
+        }
+        tx->cursor += count;
+    }
+    return true;
+}
+
+static bool map_apply_extents(const struct gpu_private_ops *ops,
+                             struct private_context *ctx,
+                             struct private_map_transaction *tx,
+                             struct private_bo *bo, unsigned long end)
+{
+    unsigned int first = (unsigned int)(tx->request.offset / GPU_PRIVATE_PAGE_SIZE);
+    while (tx->cursor < end) {
+        unsigned long va = tx->request.iova + tx->cursor * GPU_PRIVATE_PAGE_SIZE;
+        unsigned int table = walk(ops, ctx, va, NULL);
+        unsigned int index = (unsigned int)((va >> 12U) & 511UL);
+        unsigned long count = end - tx->cursor;
+        if (count > ENTRIES - index) count = ENTRIES - index;
+        if (table == GPU_PRIVATE_TABLES) {
+            if (bo != NULL) return false;
+            tx->cursor += count;
+            continue;
+        }
+        if (bo != NULL) {
+            /* Group only actually contiguous authoritative HPA backing,
+             * independently of Client-supplied GPA extents. */
+            unsigned long run = 1UL;
+            uint32_t pa = bo_page(bo, first + (unsigned int)tx->cursor)->pa_page;
+            while (run < count &&
+                   bo_page(bo, first + (unsigned int)(tx->cursor + run))->pa_page ==
+                       (unsigned long)pa + run) run++;
+            count = run;
+        }
+        for (unsigned long i = 0UL; i < count; i++) {
+            unsigned int at = index + (unsigned int)i;
+            unsigned int tag = leaf_object[table][at];
+            uint64_t pte = 0UL;
+            if (tag != 0U) {
+                (*map_tx_retired(tx, tag - 1U))++;
+                ctx->mapped--;
+                forget_leaf(table, at);
+            }
+            if (bo != NULL) {
+                pte = ((uint64_t)bo_page(bo, first + (unsigned int)(tx->cursor + i))->pa_page << 12U) |
+                    PTE_TABLE | PTE_AF | PTE_NG | PTE_USER;
+                if ((tx->request.prot & GPU_PRIVATE_WRITE) == 0UL) pte |= PTE_RO;
+                if ((tx->request.prot & GPU_PRIVATE_EXEC) == 0UL) pte |= PTE_XN;
+                pte |= (tx->request.prot & GPU_PRIVATE_CACHE) != 0UL ?
+                    (3UL << 8U) | (1UL << 2U) : 2UL << 8U;
+                leaf_object[table][at] = (unsigned short)(bo - objects + 1);
+                leaf_groups[table] |= (uint16_t)(1U << (at / 32U));
+                bo->mapping_cache = (uint16_t)(tx->request.prot & GPU_PRIVATE_CACHE);
+                cache_metadata_invalidate();
+                bo->mapped++;
+                ctx->mapped++;
+            }
+            tables[table][at] = pte;
+        }
+        ops->clean(&tables[table][index], count * sizeof(tables[0][0]));
+        tx->cursor += count;
+        if (bo == NULL && leaf_groups[table] == 0U)
+            reclaim_empty_path(ops, ctx, va);
+    }
+    return true;
+}
+
 void gpu_private_map_step(const struct gpu_private_ops *ops, const void *owner,
 			  unsigned long transaction, unsigned long sequence,
 			  struct gpu_private_result *result)
@@ -2887,45 +2990,8 @@ void gpu_private_map_step(const struct gpu_private_ops *ops, const void *owner,
 	if (end > tx->request.count)
 		end = tx->request.count;
 	if (tx->phase == GPU_PRIVATE_MAP_RESERVE) {
-		for (; tx->cursor < end; tx->cursor++) {
-			unsigned long va = tx->request.iova +
-					   tx->cursor * GPU_PRIVATE_PAGE_SIZE;
-			struct table_transaction reservation = { 0 };
-			unsigned int table = walk(
-				ops, ctx, va, bo != NULL ? &reservation : NULL);
-			unsigned int index =
-				(unsigned int)((va >> 12U) & 511UL);
-			unsigned int tag;
-
-			for (unsigned int i = 0U; i < reservation.count; i++) {
-				unsigned int n = tx->reservations++;
-				struct backing_page *saved =
-					&backing[tx->journal[1]][n];
-
-				assert(n < ENTRIES);
-				saved->ipa_page =
-					reservation.parent[i] |
-					((uint32_t)reservation.entry[i] << 16U);
-				saved->pa_page = reservation.child[i];
-			}
-			if (table == GPU_PRIVATE_TABLES) {
-				if (bo != NULL)
-					goto failed;
-				continue;
-			}
-			tag = leaf_object[table][index];
-			if (tables[table][index] == 0UL && tag == 0U)
-				continue;
-			if (tag == 0U || tag > GPU_PRIVATE_OBJECTS ||
-			    objects[tag - 1U].control ||
-			    objects[tag - 1U].owner != owner ||
-			    objects[tag - 1U].service != ctx->service ||
-			    objects[tag - 1U].mapped == 0U ||
-			    (tables[table][index] &
-			     (PTE_TABLE | PTE_AF | PTE_USER)) !=
-				    (PTE_TABLE | PTE_AF | PTE_USER))
-				goto failed;
-		}
+		if (!map_reserve_extents(ops, owner, ctx, tx, bo, end))
+			goto failed;
 		if (tx->cursor == tx->request.count) {
 			tx->cursor = 0UL;
 			tx->phase = GPU_PRIVATE_MAP_APPLY;
@@ -2933,69 +2999,11 @@ void gpu_private_map_step(const struct gpu_private_ops *ops, const void *owner,
 	} else if (tx->phase == GPU_PRIVATE_MAP_APPLY) {
 		cache_metadata_invalidate();
 		if (!tx->mutated) {
-			/* Invalidate internal summaries before any PTE edit. External
-			 * version queries reject pending state until final publication.
-			 */
 			ctx->mapping_epoch++;
 			tx->mutated = true;
 		}
-		for (; tx->cursor < end; tx->cursor++) {
-			unsigned long va = tx->request.iova +
-					   tx->cursor * GPU_PRIVATE_PAGE_SIZE;
-			unsigned int table = walk(ops, ctx, va, NULL);
-			unsigned int index = (unsigned int)((va >> 12U) &
-							    511UL),
-				     tag;
-			uint64_t pte = 0UL;
-
-			if (table == GPU_PRIVATE_TABLES) {
-				if (bo != NULL)
-					goto failed;
-				continue;
-			}
-			tag = leaf_object[table][index];
-			if (tag != 0U) {
-				(*map_tx_retired(tx, tag - 1U))++;
-				ctx->mapped--;
-				forget_leaf(table, index);
-			}
-			if (bo != NULL) {
-				unsigned int first =
-					(unsigned int)(tx->request.offset /
-						       GPU_PRIVATE_PAGE_SIZE);
-
-				pte = ((uint64_t)bo_page(
-					       bo,
-					       first + (unsigned int)tx->cursor)
-					       ->pa_page
-				       << 12U) |
-				      PTE_TABLE | PTE_AF | PTE_NG | PTE_USER;
-				if ((tx->request.prot & GPU_PRIVATE_WRITE) ==
-				    0UL)
-					pte |= PTE_RO;
-				if ((tx->request.prot & GPU_PRIVATE_EXEC) ==
-				    0UL)
-					pte |= PTE_XN;
-				pte |= (tx->request.prot & GPU_PRIVATE_CACHE) !=
-						       0UL ?
-					       (3UL << 8U) | (1UL << 2U) :
-					       2UL << 8U;
-				leaf_object[table][index] =
-					(unsigned short)(bo - objects + 1);
-				leaf_groups[table] |=
-					(uint16_t)(1U << (index / 32U));
-				bo->mapping_cache =
-					(uint16_t)(tx->request.prot &
-						   GPU_PRIVATE_CACHE);
-				cache_metadata_invalidate();
-				bo->mapped++;
-				ctx->mapped++;
-			}
-			tables[table][index] = pte;
-			ops->clean(&tables[table][index], sizeof(pte));
-			if (bo == NULL && leaf_groups[table] == 0U)
-				reclaim_empty_path(ops, ctx, va);
-		}
+		if (!map_apply_extents(ops, ctx, tx, bo, end))
+			goto failed;
 		if (tx->cursor == tx->request.count)
 			tx->phase = GPU_PRIVATE_MAP_COMMIT;
 	} else if (tx->phase == GPU_PRIVATE_MAP_COMMIT) {
@@ -3024,6 +3032,84 @@ failed:
 	tx->sequence++;
 	map_tx_result(ctx, tx, result);
 	tx->last = *result;
+}
+
+/* Keep all original preflight/rollback/quarantine/reference rules, but consume
+ * the bounded transaction within one EL2 entry and one private descriptor.
+ */
+void gpu_private_map_batch(const struct gpu_private_ops *ops, const void *owner,
+			   unsigned long context,
+			   const struct gpu_private_map_batch_request *batch,
+			   struct gpu_private_result *result)
+{
+	struct private_bo *bo;
+	unsigned long first, cursor = 0UL, token, budget;
+	const struct gpu_private_map_request *request;
+
+	_Static_assert(sizeof(*batch) == GPU_PRIVATE_PAGE_SIZE,
+		       "MAP_BATCH descriptor must be exactly one page");
+	result_init(result);
+	if (batch == NULL || batch->extent_count >
+				GPU_PRIVATE_MAP_BATCH_MAX_EXTENTS ||
+	    (batch->reserved[0] | batch->reserved[1]) != 0UL)
+		return;
+	for (unsigned int i = (unsigned int)batch->extent_count;
+	     i < GPU_PRIVATE_MAP_BATCH_MAX_EXTENTS; i++)
+		if ((batch->extents[i].ipa | batch->extents[i].count) != 0UL)
+			return;
+	request = &batch->map;
+	if (request->count == 0UL || request->count >
+					GPU_PRIVATE_BO_BLOCKS * ENTRIES)
+		return;
+	if (request->object == 0UL) {
+		if (batch->extent_count != 0UL)
+			return;
+	} else {
+		bo = bo_lookup(owner, request->object);
+		first = request->offset / GPU_PRIVATE_PAGE_SIZE;
+		if (bo == NULL || bo->control || bo->closing ||
+		    bo->registered != bo->pages ||
+		    (request->offset & PAGE_MASK) != 0UL ||
+		    first >= bo->pages || request->count > bo->pages - first)
+			return;
+		/* Validate every supplied GPA against RMM-owned registration.
+		 * Owner, service, permissions, epoch and AS-idle predicates are
+		 * still checked by map_begin below, before any PTE mutation.
+		 */
+		for (unsigned long i = 0UL; i < batch->extent_count; i++) {
+			const struct gpu_private_map_extent *extent = &batch->extents[i];
+
+			if ((extent->ipa & PAGE_MASK) != 0UL ||
+			    extent->count == 0UL ||
+			    extent->count > request->count - cursor ||
+			    extent->ipa > ULONG_MAX -
+				(extent->count - 1UL) * GPU_PRIVATE_PAGE_SIZE)
+				return;
+			for (unsigned long j = 0UL; j < extent->count; j++)
+				if ((extent->ipa / GPU_PRIVATE_PAGE_SIZE) + j !=
+				    bo_page(bo, (unsigned int)(first + cursor + j))->ipa_page)
+					return;
+			cursor += extent->count;
+		}
+		if (batch->extent_count != 0UL && cursor != request->count)
+			return;
+	}
+	gpu_private_map_begin(ops, owner, context, request, result);
+	if (result->status != GPU_PRIVATE_INCOMPLETE)
+		return;
+	token = result->value[0];
+	budget = 2UL * ((request->count + GPU_PRIVATE_BATCH - 1UL) /
+			GPU_PRIVATE_BATCH) + 1UL;
+	while (budget-- != 0UL && result->status == GPU_PRIVATE_INCOMPLETE)
+		gpu_private_map_step(ops, owner, token, result->value[2], result);
+	if (result->status != GPU_PRIVATE_SUCCESS) {
+		struct gpu_private_result discarded, failure = *result;
+
+		gpu_private_map_abort(ops, owner, token, &discarded);
+		*result = failure;
+		if (result->status == GPU_PRIVATE_INCOMPLETE)
+			result->status = GPU_PRIVATE_STATE;
+	}
 }
 
 void gpu_private_map_abort(const struct gpu_private_ops *ops, const void *owner,

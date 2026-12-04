@@ -62,6 +62,7 @@ struct gpu_private_result;
 #define GPU_PRIVATE_CAP_TASK_OBSERVATION 2199023255552ULL
 #define GPU_PRIVATE_CAP_IRQ_SECURITY 4398046511104ULL
 #define GPU_PRIVATE_CAP_TASK_OBSERVER 8796093022208ULL
+#define GPU_PRIVATE_CAP_MAP_BATCH 17592186044416ULL
 #define GPU_PRIVATE_IRQ_PROGRESS 1U
 #define GPU_PRIVATE_IRQ_FAULT 2U
 #define GPU_PRIVATE_IRQ_COMPLETE 3U
@@ -111,6 +112,21 @@ struct gpu_private_map_request {
 	unsigned long request_id, version;
 	unsigned long object, offset, iova, count, prot;
 };
+
+#define GPU_PRIVATE_MAP_BATCH_MAX_EXTENTS 251U
+struct gpu_private_map_extent {
+	unsigned long ipa, count;
+};
+struct gpu_private_map_batch_request {
+	struct gpu_private_map_request map;
+	unsigned long extent_count;
+	struct gpu_private_map_extent extents[GPU_PRIVATE_MAP_BATCH_MAX_EXTENTS];
+	unsigned long reserved[2];
+};
+void gpu_private_map_batch(const struct gpu_private_ops *ops, const void *owner,
+			   unsigned long context,
+			   const struct gpu_private_map_batch_request *batch,
+			   struct gpu_private_result *result);
 
 enum gpu_private_map_phase {
 	GPU_PRIVATE_MAP_RESERVE = 1,
@@ -372,7 +388,8 @@ enum gpu_private_operation {
 	GPU_PRIVATE_GROUP_IRQ_PEEK,
 	GPU_PRIVATE_GROUP_IRQ_CLAIM,
 	GPU_PRIVATE_TASK_OBSERVER_ARM,
-	GPU_PRIVATE_TASK_OBSERVER_POLL
+	GPU_PRIVATE_TASK_OBSERVER_POLL,
+	GPU_PRIVATE_MAP_BATCH
 };
 
 void gpu_private_bo_idle(const void *owner, unsigned long handle,

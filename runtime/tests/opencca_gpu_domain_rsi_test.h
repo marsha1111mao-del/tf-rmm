@@ -38,7 +38,7 @@ static bool copy_page_input(struct rec *rec, unsigned long ipa, size_t bytes,
 		void *destination, struct rsi_result *res)
 {
 	assert(domain_policy_locked && rec != NULL && res != NULL);
-	if (domain_input_fault || ipa == 0UL || bytes > sizeof(input_commands[0])) return false;
+	if (domain_input_fault || ipa == 0UL || bytes > GPU_PRIVATE_PAGE_SIZE) return false;
 	memcpy(destination, (void *)(uintptr_t)ipa, bytes);
 	return true;
 }

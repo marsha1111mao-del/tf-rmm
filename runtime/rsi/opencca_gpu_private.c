@@ -652,7 +652,8 @@ void handle_rsi_opencca_gpu_private(struct rec *rec, struct rsi_result *res)
 					  GPU_PRIVATE_CAP_TASK_DISPATCH_LIVE |
 					  GPU_PRIVATE_CAP_BO_IDLE |
 					  GPU_PRIVATE_CAP_TASK_OBSERVATION |
-					  GPU_PRIVATE_CAP_TASK_OBSERVER;
+					  GPU_PRIVATE_CAP_TASK_OBSERVER |
+					  GPU_PRIVATE_CAP_MAP_BATCH;
 			result.value[2] = GPU_PRIVATE_BATCH;
 			if (firmware_operations.irq != NULL)
 				result.value[1] |= GPU_PRIVATE_CAP_IRQ_SECURITY;
@@ -763,6 +764,20 @@ void handle_rsi_opencca_gpu_private(struct rec *rec, struct rsi_result *res)
 			gpu_private_map(&operations, owner, handle, a, b, c, d,
 					e, &result);
 		break;
+	case GPU_PRIVATE_MAP_BATCH: {
+		struct gpu_private_map_batch_request *batch =
+			(void *)input_pages[cpu];
+
+		if ((b | c | d | e) != 0UL ||
+		    !copy_page_input(rec, a, sizeof(*batch), batch, res))
+			break;
+		gpu_firmware_context_yield(&firmware_operations, &operations,
+					   owner, handle, &result);
+		if (result.status == GPU_PRIVATE_SUCCESS)
+			gpu_private_map_batch(&operations, owner, handle, batch,
+					      &result);
+		break;
+	}
 	case GPU_PRIVATE_MAP_BEGIN: {
 		struct gpu_private_map_request request;
 
