@@ -41,7 +41,11 @@
 #define GPU_MMU_FEATURES 0x14UL
 #define GPU_AS_PRESENT 0x18UL
 #define GPU_STATUS 0x34UL
+#define GPU_FAULT_STATUS 0x3cUL
 #define GPU_ACTIVE 1U
+#define GPU_NATIVE_BUSY_MASK (GPU_ACTIVE | (1U << 1U) | (1U << 4U) | (1U << 7U))
+#define GPU_CACHE_COMPLETED (1U << 17U)
+#define GPU_NATIVE_FLUSH 0x3304U
 #define AS_BASE(slot) (0x2400UL + (unsigned long)(slot) * 0x40UL)
 #define AS_TRANSTAB_LO(slot) (AS_BASE(slot) + 0x00UL)
 #define AS_TRANSTAB_HI(slot) (AS_BASE(slot) + 0x04UL)
@@ -73,6 +77,96 @@ static uint32_t reg_read(unsigned long offset)
 {
 	return read32(
 		(volatile void *)(uintptr_t)(OPENCCA_GPU_MMIO_BASE + offset));
+}
+
+/* Native fault notifications and inspection are serialized by the RMM
+ * policy/mapping locks. The latch survives IRQ W1C and owner transitions.
+ * Only a successful trusted reset clears it; accumulated fault history stays.
+ */
+static bool native_fault_latched;
+static bool native_tracking;
+static bool native_flush(void);
+
+void plat_opencca_gpu_native_enable(bool enabled)
+{
+	native_tracking = enabled;
+}
+
+bool plat_opencca_gpu_native_supported(void)
+{
+	return read_cntfrq_el0() != 0UL;
+}
+
+uint64_t plat_opencca_gpu_native_clock_ns(void)
+{
+	uint64_t ticks = read_cntpct_el0();
+	uint64_t frequency = read_cntfrq_el0();
+
+	if (frequency == 0U)
+		return 0U;
+	return ticks / frequency * UINT64_C(1000000000) +
+	       ticks % frequency * UINT64_C(1000000000) / frequency;
+}
+
+bool plat_opencca_gpu_native_fault(void)
+{
+	uint32_t present = reg_read(GPU_AS_PRESENT);
+	bool fault = (reg_read(GPU_INT_RAWSTAT) & 3U) != 0U ||
+		     (reg_read(MMU_INT_RAWSTAT) & MMU_FAULT_MASK) != 0U ||
+		     (reg_read(GPU_FAULT_STATUS) & 255U) != 0U;
+
+	for (unsigned int slot = 0U; slot < GPU_AS_COUNT; slot++) {
+		if ((present & (1U << slot)) != 0U)
+			fault |= (reg_read(AS_FAULTSTATUS(slot)) & 255U) != 0U;
+	}
+	native_fault_latched |= fault;
+	return fault;
+}
+
+static bool native_stopped(bool full)
+{
+	uint32_t present = reg_read(GPU_AS_PRESENT);
+	bool stopped;
+
+	stopped = reg_read(MCU_CONTROL) == 0U && reg_read(MCU_STATUS) == 0U &&
+		  (reg_read(GPU_STATUS) & GPU_NATIVE_BUSY_MASK) == 0U &&
+		  reg_read(GPU_INT_MASK) == 0U && reg_read(JOB_INT_MASK) == 0U &&
+		  reg_read(MMU_INT_MASK) == 0U && reg_read(GPU_INT_RAWSTAT) == 0U &&
+		  reg_read(JOB_INT_RAWSTAT) == 0U && reg_read(MMU_INT_RAWSTAT) == 0U;
+	for (unsigned int slot = 0U; slot < GPU_AS_COUNT; slot++) {
+		if ((present & (1U << slot)) == 0U)
+			continue;
+		stopped &= (reg_read(AS_STATUS(slot)) & AS_ACTIVE) == 0U &&
+			   (reg_read(AS_TRANSCFG_LO(slot)) & 15U) <= 1U;
+		if (full) {
+			stopped &= reg_read(AS_TRANSTAB_LO(slot)) == 0U &&
+				   reg_read(AS_TRANSTAB_HI(slot)) == 0U &&
+				   reg_read(AS_MEMATTR_LO(slot)) == 0U &&
+				   reg_read(AS_MEMATTR_HI(slot)) == 0U &&
+				   reg_read(AS_TRANSCFG_HI(slot)) == 0U;
+		}
+	}
+	return stopped;
+}
+
+bool plat_opencca_gpu_native_inspect(bool full)
+{
+	if (!native_tracking)
+		return false;
+	(void)plat_opencca_gpu_native_fault();
+	if (native_fault_latched || !native_stopped(full))
+		return false;
+	return true;
+}
+
+bool plat_opencca_gpu_native_drain(void)
+{
+	if (!native_tracking || native_fault_latched || !native_stopped(false))
+		return false;
+	if (!native_flush())
+		return false;
+	(void)plat_opencca_gpu_native_fault();
+	return !native_fault_latched && native_stopped(false);
 }
 
 bool plat_opencca_gpu_irq_idle(uint32_t expected_gpu, uint32_t expected_job,
@@ -116,6 +210,21 @@ static bool poll_timeout(unsigned long offset, uint32_t mask, uint32_t expected,
 static bool poll(unsigned long offset, uint32_t mask, uint32_t expected)
 {
 	return poll_timeout(offset, mask, expected, TIMEOUT_US);
+}
+
+static bool native_flush(void)
+{
+	/* Powered-down L2 after a trusted reset has no outstanding cache work. */
+	if (reg_read(L2_READY_LO) == 0U && reg_read(L2_READY_LO + 4UL) == 0U)
+		return true;
+	reg_write(GPU_INT_CLEAR, GPU_CACHE_COMPLETED);
+	reg_write(GPU_CMD, GPU_NATIVE_FLUSH);
+	if (!poll(GPU_INT_RAWSTAT, GPU_CACHE_COMPLETED, GPU_CACHE_COMPLETED))
+		return false;
+	/* Clear only the completion generated here. Preserve all fault sources. */
+	reg_write(GPU_INT_CLEAR, GPU_CACHE_COMPLETED);
+	dsb(sy);
+	return true;
 }
 
 static void clear_irqs(void)
@@ -676,6 +785,10 @@ bool plat_opencca_gpu_reset(bool preserve_irqs)
 	uint32_t mmu_mask = reg_read(MMU_INT_MASK);
 	bool completed;
 
+	/* The inactive native extension adds no MMIO to legacy resets. */
+	if (native_tracking)
+		(void)plat_opencca_gpu_native_fault();
+
 	reg_write(GPU_INT_MASK, 0U);
 	reg_write(JOB_INT_MASK, 0U);
 	reg_write(MMU_INT_MASK, 0U);
@@ -699,6 +812,8 @@ bool plat_opencca_gpu_reset(bool preserve_irqs)
 		reg_write(GPU_INT_MASK, gpu_mask);
 	}
 	dsb(sy);
+	if (completed)
+		native_fault_latched = false;
 	return completed;
 }
 

@@ -9,6 +9,7 @@
 #include <granule.h>
 #include <limits.h>
 #include <opencca_gpu_lease.h>
+#include <opencca_gpu_irq.h>
 #include <opencca_gpu_private.h>
 #include <opencca_gpu_role.h>
 #include <opencca_iommu.h>
@@ -32,11 +33,14 @@ static spinlock_t opencca_gpu_mappings_lock;
  */
 static unsigned long gpu_batch[MAX_CPUS][OPENCCA_GPU_LEASE_BATCH];
 
+static const unsigned char host_dma_guard_owner;
+
 unsigned long smc_opencca_dma_guard(unsigned long op, unsigned long domain,
 				    unsigned long iova, unsigned long pa,
 				    unsigned long size)
 {
 	bool accepted = false;
+	const void *mapping_owner = &host_dma_guard_owner;
 
 	/* The legacy Host-cookie ABI must never release registrations owned
 	 * by the managed-table service, even if Host knows its public handle.
@@ -65,9 +69,11 @@ unsigned long smc_opencca_dma_guard(unsigned long op, unsigned long domain,
 	}
 	spinlock_acquire(&opencca_gpu_mappings_lock);
 	if (op == 1UL)
-		accepted = opencca_dma_map_acquire(domain, iova, pa, size);
+		accepted = opencca_dma_map_acquire(mapping_owner, mapping_owner, domain, iova,
+						   pa, size);
 	else if (op == 2UL && pa == 0UL)
-		accepted = opencca_dma_map_release(domain, iova, size);
+		accepted = opencca_dma_map_release(mapping_owner, domain,
+						   iova, size);
 	spinlock_release(&opencca_gpu_mappings_lock);
 	return accepted ? RMI_SUCCESS : RMI_ERROR_INPUT;
 }
@@ -93,24 +99,47 @@ bool opencca_gpu_page_busy(unsigned long hpa)
 	return busy;
 }
 
-bool opencca_gpu_dma_reserve(unsigned long domain, unsigned long iova,
-			     unsigned long pa, unsigned long size)
+bool opencca_gpu_page_busy_reason(unsigned long hpa,
+				  unsigned long reason[4])
+{
+	bool busy;
+
+	spinlock_acquire(&opencca_gpu_mappings_lock);
+	busy = opencca_gpu_busy_reason_locked(hpa, reason);
+	spinlock_release(&opencca_gpu_mappings_lock);
+	return busy;
+}
+
+bool opencca_gpu_dma_reserve(const void *memory_owner,
+			     const void *domain_owner, unsigned long domain,
+			     unsigned long iova, unsigned long pa,
+			     unsigned long size)
 {
 	bool accepted;
 
+	/* Host-owned NS translations still have a stable non-Realm owner. They
+	 * can never be bulk-released by a dead Realm reclaim.
+	 */
+	if (memory_owner == NULL)
+		memory_owner = &host_dma_guard_owner;
+	if (domain_owner == NULL)
+		domain_owner = &host_dma_guard_owner;
 	spinlock_acquire(&opencca_gpu_mappings_lock);
-	accepted = opencca_dma_map_acquire(domain, iova, pa, size);
+	accepted = opencca_dma_map_acquire(memory_owner, domain_owner, domain,
+					   iova, pa, size);
 	spinlock_release(&opencca_gpu_mappings_lock);
 	return accepted;
 }
 
-bool opencca_gpu_dma_retire(unsigned long domain, unsigned long iova,
-			    unsigned long size)
+bool opencca_gpu_dma_retire(const void *owner, unsigned long domain,
+			    unsigned long iova, unsigned long size)
 {
 	bool accepted;
 
+	if (owner == NULL)
+		owner = &host_dma_guard_owner;
 	spinlock_acquire(&opencca_gpu_mappings_lock);
-	accepted = opencca_dma_map_release(domain, iova, size);
+	accepted = opencca_dma_map_release(owner, domain, iova, size);
 	spinlock_release(&opencca_gpu_mappings_lock);
 	return accepted;
 }
@@ -173,6 +202,45 @@ static const struct opencca_gpu_ops gpu_ops = {
 	.reset = plat_opencca_gpu_reset,
 	.revoke_mmio = opencca_gpu_revoke_mmio,
 	.opp_valid = plat_opencca_gpu_opp_valid
+};
+
+/* Other platforms and source-only protocol fixtures retain the original ABI. */
+__attribute__((weak)) bool plat_opencca_gpu_native_supported(void)
+{
+	return false;
+}
+
+__attribute__((weak)) void plat_opencca_gpu_native_enable(bool enabled)
+{
+	(void)enabled;
+}
+
+__attribute__((weak)) bool plat_opencca_gpu_native_inspect(bool full)
+{
+	(void)full;
+	return false;
+}
+
+__attribute__((weak)) bool plat_opencca_gpu_native_fault(void)
+{
+	return false;
+}
+
+__attribute__((weak)) bool plat_opencca_gpu_native_drain(void)
+{
+	return false;
+}
+
+__attribute__((weak)) uint64_t plat_opencca_gpu_native_clock_ns(void)
+{
+	return 0U;
+}
+
+static const struct opencca_gpu_native_ops native_ops = {
+	.device = &gpu_ops,
+	.inspect = plat_opencca_gpu_native_inspect,
+	.drain = plat_opencca_gpu_native_drain,
+	.clock_ns = plat_opencca_gpu_native_clock_ns,
 };
 
 static void opencca_gpu_role_claim_measure(struct granule *g_rd,
@@ -377,12 +445,95 @@ bool opencca_gpu_root_statistics(unsigned int selector, unsigned long values[4])
 	return permitted;
 }
 
+static void native_context_smc(unsigned long rd_pa, unsigned long packed,
+			       struct smc_result *res)
+{
+	unsigned int action = packed & 255UL;
+	unsigned int k = (packed >> 8U) & 255UL;
+	unsigned int r = (packed >> 16U) & 255UL;
+	unsigned int selector = action == OPENCCA_GPU_NATIVE_QUERY ? k : 0U;
+	uint32_t epoch = (uint32_t)(packed >> 32U);
+	struct opencca_gpu_native_result result;
+	struct granule *g_rd;
+	struct rd *rd;
+	unsigned long rd_state;
+
+	res->x[0] = RMI_ERROR_INPUT;
+	res->x[1] = OPENCCA_GPU_NATIVE_INVALID;
+	if ((packed & 0xff000000UL) != 0UL || action > OPENCCA_GPU_NATIVE_RECOVER ||
+	    selector > 11U || (action == OPENCCA_GPU_NATIVE_QUERY && r != 0U))
+		return;
+	if (!plat_opencca_gpu_native_supported()) {
+		res->x[1] = OPENCCA_GPU_NATIVE_UNSUPPORTED;
+		return;
+	}
+	g_rd = find_lock_granule(rd_pa, GRANULE_STATE_RD);
+	if (g_rd == NULL)
+		return;
+	rd = buffer_granule_map(g_rd, SLOT_RD);
+	assert(rd != NULL);
+	rd_state = get_rd_state_locked(rd);
+	buffer_unmap(rd);
+	granule_unlock(g_rd);
+	if (rd_state != REALM_ACTIVE &&
+	    !(rd_state == REALM_SYSTEM_OFF &&
+	      (action == OPENCCA_GPU_NATIVE_RECOVER || action == OPENCCA_GPU_NATIVE_RETIRE ||
+	       action == OPENCCA_GPU_NATIVE_QUERY)))
+		return;
+	/* The RMI policy lock pins RD lifetime. Do not hold its lock across the
+	 * revoke callback, which obtains that same RD lock to remove raw aliases.
+	 */
+	spinlock_acquire(&opencca_gpu_mappings_lock);
+	if ((action == OPENCCA_GPU_NATIVE_CREATE || action == OPENCCA_GPU_NATIVE_RESUME) &&
+	    gpu_private_raw_access_blocked()) {
+		spinlock_release(&opencca_gpu_mappings_lock);
+		res->x[1] = OPENCCA_GPU_NATIVE_BUSY;
+		return;
+	}
+	opencca_gpu_native_context(&native_ops, g_rd, action, epoch,
+				  action == OPENCCA_GPU_NATIVE_QUERY ? 0U : k, r, &result);
+	if (result.status == OPENCCA_GPU_NATIVE_SUCCESS)
+		plat_opencca_gpu_native_enable(result.contexts != 0U);
+	spinlock_release(&opencca_gpu_mappings_lock);
+	if (result.status == OPENCCA_GPU_NATIVE_SUCCESS) {
+		if (action == OPENCCA_GPU_NATIVE_PARK || action == OPENCCA_GPU_NATIVE_RECOVER ||
+		    action == OPENCCA_GPU_NATIVE_RETIRE) {
+			granule_lock(g_rd, GRANULE_STATE_RD);
+			opencca_gpu_role_claim_clear_locked(g_rd);
+			granule_unlock(g_rd);
+		}
+		res->x[0] = RMI_SUCCESS;
+	}
+	res->x[1] = result.status | ((unsigned long)result.phase << 8U) |
+		    ((unsigned long)result.state_lost << 16U);
+	res->x[2] = result.epoch;
+	switch (selector) {
+	case 0: res->x[3] = result.handoffs; break;
+	case 1: res->x[3] = result.minimum_checks; break;
+	case 2: res->x[3] = result.full_checks; break;
+	case 3: res->x[3] = result.resets; break;
+	case 4: res->x[3] = result.recoveries; break;
+	case 5: res->x[3] = result.revoke_ns; break;
+	case 6: res->x[3] = result.check_ns; break;
+	case 7: res->x[3] = result.reset_ns; break;
+	case 8: res->x[3] = result.contexts; break;
+	case 9: res->x[3] = result.check_interval | (result.reset_interval << 8U); break;
+	case 10: res->x[3] = result.faults; break;
+	case 11: res->x[3] = result.drain_ns; break;
+	default: break;
+	}
+}
+
 void smc_opencca_gpu_pm(unsigned long operation, unsigned long argument,
 			unsigned long error, struct smc_result *res)
 {
 	bool accepted, was_mediated;
 
 	memset(res, 0, sizeof(*res));
+	if (operation == OPENCCA_GPU_NATIVE_CONTEXT) {
+		native_context_smc(argument, error, res);
+		return;
+	}
 	if (operation == OPENCCA_GPU_PRIVATE_RECLAIM) {
 		struct gpu_private_result result;
 
@@ -423,6 +574,8 @@ void smc_opencca_gpu_pm(unsigned long operation, unsigned long argument,
 	if (accepted && (operation == OPENCCA_GPU_RELEASE ||
 			 (was_mediated && operation == OPENCCA_GPU_RESET)))
 		opencca_gpu_private_device_revoked();
+	if (accepted && operation == OPENCCA_GPU_RELEASE)
+		opencca_gpu_irq_recovery_handoff_released();
 }
 
 void handle_rsi_opencca_gpu_control(struct rec *rec, struct rsi_result *res)
@@ -434,7 +587,7 @@ void handle_rsi_opencca_gpu_control(struct rec *rec, struct rsi_result *res)
 	res->action = UPDATE_REC_RETURN_TO_REALM;
 	memset(&res->smc_res, 0, sizeof(res->smc_res));
 	res->smc_res.x[0] = RSI_ERROR_INPUT;
-	for (unsigned int i = 2U; i < 8U; i++) {
+	for (unsigned int i = operation == 2UL ? 3U : 2U; i < 8U; i++) {
 		if (rec->regs[i] != 0UL)
 			return;
 	}
@@ -448,6 +601,26 @@ void handle_rsi_opencca_gpu_control(struct rec *rec, struct rsi_result *res)
 	else if (operation == 1UL)
 		accepted = opencca_gpu_control(&gpu_ops, rec->realm_info.g_rd,
 					       OPENCCA_GPU_RESET, 0UL, 0UL);
+	else if (operation == 2UL && rec->regs[2] != 0UL && rec->regs[2] <= UINT32_MAX) {
+		struct opencca_gpu_native_result native;
+
+		opencca_gpu_native_context(&native_ops, rec->realm_info.g_rd,
+			OPENCCA_GPU_NATIVE_QUERY, (uint32_t)rec->regs[2], 0U, 0U, &native);
+		if (native.status == OPENCCA_GPU_NATIVE_SUCCESS &&
+		    native.phase == OPENCCA_GPU_NATIVE_ACTIVE && plat_opencca_gpu_native_fault())
+			accepted = opencca_gpu_native_fault(rec->realm_info.g_rd, native.epoch);
+	} else if (operation == 3UL) {
+		struct opencca_gpu_native_result native;
+
+		opencca_gpu_native_context(&native_ops, rec->realm_info.g_rd,
+			OPENCCA_GPU_NATIVE_QUERY, 0U, 0U, 0U, &native);
+		if (native.status == OPENCCA_GPU_NATIVE_SUCCESS && native.epoch != 0U) {
+			res->smc_res.x[1] = native.epoch;
+			res->smc_res.x[2] = native.phase | ((unsigned long)native.state_lost << 8U);
+			res->smc_res.x[3] = plat_opencca_gpu_native_clock_ns();
+			accepted = true;
+		}
+	}
 	res->smc_res.x[0] = accepted ? RSI_SUCCESS : RSI_ERROR_INPUT;
 	spinlock_release(&opencca_gpu_mappings_lock);
 	if (accepted && operation == 0UL)
@@ -481,6 +654,8 @@ bool opencca_gpu_pm_destroy_allowed(struct granule *g_rd)
 
 	spinlock_acquire(&opencca_gpu_mappings_lock);
 	allowed = opencca_gpu_pm_destroy_begin(g_rd);
+	if (allowed)
+		plat_opencca_gpu_native_enable(opencca_gpu_native_count() != 0U);
 	spinlock_release(&opencca_gpu_mappings_lock);
 	return allowed;
 }
@@ -557,6 +732,7 @@ void opencca_gpu_release_realm_mappings(struct granule *g_rd)
 	spinlock_acquire(&opencca_gpu_mappings_lock);
 	opencca_gpu_mmio_release(g_rd);
 	released = opencca_gpu_lease_release_owner(g_rd);
+	released += opencca_gpu_dma_map_release_owner(g_rd);
 	active = opencca_gpu_lease_active();
 	spinlock_release(&opencca_gpu_mappings_lock);
 	if (released != 0U)

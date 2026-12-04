@@ -3,6 +3,7 @@
 #define OPENCCA_GPU_H
 
 #include <stdbool.h>
+#include <stdint.h>
 
 struct gpu_firmware_config;
 struct granule;
@@ -24,7 +25,12 @@ enum opencca_gpu_operation {
 	/* Host cleanup request: argument is an RD, never a page/root address.
 	 * RMM requires zero RECs, a non-NEW Realm and trusted GPU revocation.
 	 */
-	OPENCCA_GPU_PRIVATE_RECLAIM = 7U
+	OPENCCA_GPU_PRIVATE_RECLAIM = 7U,
+	/* x2=actual RD PA, x3=epoch[63:32]|reserved[31:24]|R[23:16]|
+	 * K-or-query-selector[15:8]|native action[7:0]. Opcode 8 is reserved
+	 * for the historical destructive native handoff protocol.
+	 */
+	OPENCCA_GPU_NATIVE_CONTEXT = 9U
 };
 
 enum opencca_gpu_state {
@@ -46,6 +52,85 @@ struct opencca_gpu_ops {
 	bool (*revoke_mmio)(const void *owner);
 	bool (*opp_valid)(unsigned long frequency);
 };
+
+#define OPENCCA_GPU_NATIVE_CONTEXTS 4U
+
+enum opencca_gpu_native_action {
+	OPENCCA_GPU_NATIVE_CREATE,
+	OPENCCA_GPU_NATIVE_RESUME,
+	OPENCCA_GPU_NATIVE_PARK,
+	OPENCCA_GPU_NATIVE_RETIRE,
+	OPENCCA_GPU_NATIVE_QUERY,
+	OPENCCA_GPU_NATIVE_RECOVER
+};
+
+enum opencca_gpu_native_status {
+	OPENCCA_GPU_NATIVE_SUCCESS,
+	OPENCCA_GPU_NATIVE_INVALID,
+	OPENCCA_GPU_NATIVE_STALE,
+	OPENCCA_GPU_NATIVE_BUSY,
+	OPENCCA_GPU_NATIVE_UNSUPPORTED,
+	OPENCCA_GPU_NATIVE_QUARANTINED,
+	OPENCCA_GPU_NATIVE_EXHAUSTED
+};
+
+enum opencca_gpu_native_phase {
+	OPENCCA_GPU_NATIVE_UNUSED,
+	OPENCCA_GPU_NATIVE_PARKED,
+	OPENCCA_GPU_NATIVE_ACTIVE,
+	OPENCCA_GPU_NATIVE_UNCERTAIN
+};
+
+struct opencca_gpu_native_ops {
+	const struct opencca_gpu_ops *device;
+	/* Trusted current MMIO checks after raw access has been revoked.
+	 * Every call checks stopped DMA/MCU, disabled ASes and IRQ ownership.
+	 * full additionally audits all native state and retained fault history.
+	 */
+	bool (*inspect)(bool full);
+	bool (*drain)(void);
+	uint64_t (*clock_ns)(void);
+};
+
+struct opencca_gpu_native_result {
+	enum opencca_gpu_native_status status;
+	enum opencca_gpu_native_phase phase;
+	uint32_t epoch;
+	bool state_lost;
+	unsigned int contexts;
+	unsigned int check_interval;
+	unsigned int reset_interval;
+	uint64_t handoffs;
+	uint64_t minimum_checks;
+	uint64_t full_checks;
+	uint64_t resets;
+	uint64_t recoveries;
+	uint64_t faults;
+	uint64_t revoke_ns;
+	uint64_t check_ns;
+	uint64_t drain_ns;
+	uint64_t reset_ns;
+};
+
+/* The adapter validates the actual RD and holds the mapping/policy locks.
+ * PARK retains every backing lease. RETIRE is allowed only from PARKED.
+ * Epochs are never recycled, including after the final owner is retired.
+ * QUERY epoch=0 reads current state without mutating a generation.
+ */
+void opencca_gpu_native_context(const struct opencca_gpu_native_ops *ops,
+			       const void *candidate,
+			       enum opencca_gpu_native_action action,
+			       uint32_t epoch, unsigned int check_interval,
+			       unsigned int reset_interval,
+			       struct opencca_gpu_native_result *result);
+bool opencca_gpu_native_fault(const void *candidate, uint32_t epoch);
+unsigned int opencca_gpu_native_count(void);
+bool plat_opencca_gpu_native_supported(void);
+void plat_opencca_gpu_native_enable(bool enabled);
+bool plat_opencca_gpu_native_inspect(bool full);
+bool plat_opencca_gpu_native_drain(void);
+bool plat_opencca_gpu_native_fault(void);
+uint64_t plat_opencca_gpu_native_clock_ns(void);
 
 /* All state/lease operations are serialized by the adapter's mapping lock. */
 bool opencca_gpu_mmio_grant(const void *owner);
